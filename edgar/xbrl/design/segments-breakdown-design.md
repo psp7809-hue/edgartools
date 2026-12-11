@@ -28,8 +28,10 @@ seg = fin.segments()
 seg.revenue            # Breakdown
 seg.profit             # Breakdown of the filer's primary segment profit measure
 seg.profit_measures    # every profit-like measure reported by segment
-seg.assets             # Breakdown, when tagged
-seg.views              # breakdowns that exist for this filing, e.g. ['segment', 'geography', 'product']
+seg.profit_choice      # how profit was chosen: rule, candidates, alternatives (section 7)
+seg.assets             # Breakdown, when tagged; else SegmentDataNotFoundError with the reason
+seg.views              # axes the revenue concept is tagged on, e.g. ['segment', 'geography', 'product']
+seg.breakdown(seg.profit_measures[1])   # any measure or QName by segment
 
 # B. drill-down from any statement line
 fin.income_statement()["Revenue"].breakdown("segment")
@@ -50,8 +52,14 @@ fin.breakdown("Revenue", by=["segment", "geography"], period="FY2025")
 | `geography` | `srt:StatementGeographicalAxis` |
 | `customer` | `srt:MajorCustomersAxis` |
 
+`segment`, `geography` and `product` are answered. `customer` raises `ValidationError` saying
+why: major customers are tagged almost only as `ConcentrationRiskPercentage1`, and the few
+amounts tagged never add up to the total. `subsegment` raises too, since subsegments appear under
+their segment in `by="segment"`. Cross-cuts (`by=[...]`) raise until step 5 of section 11.
+
 `Breakdown` exposes `.rows`, `.periods`, `.concept`, `.axis`, `.basis`, `.reconciliation`,
-`.warnings`, `.to_dataframe()`, `.total()`, `.tree` and `.validate()`, and renders with rich.
+`.warnings`, `.classification`, `.to_dataframe()`, `.total()`, `.tree` and `.validate()`, and
+renders with rich. A row's `role` is `segment` for a member of whichever axis is broken down.
 
 ### DataFrame
 
@@ -95,7 +103,9 @@ New package `edgar/xbrl/segments/`; nothing in it imports `edgar.financials`.
 | `hierarchy.py` | member tree from the role's presentation tree, subsegment-axis children, subtotals |
 | `reconcile.py` | reconciling candidates, minimum-residual search, decimals-based tolerance |
 | `periods.py` | reporting periods (section 8): end-date filter, grouping durations by rank, labels |
-| `models.py` | `Breakdown`, `BreakdownRow`, `Reconciliation`, `SegmentReport` (frozen dataclasses) |
+| `models.py` | `Breakdown`, `BreakdownRow`, `Reconciliation` (frozen dataclasses) |
+| `profit.py` | profit-like candidates, components, the family rule (section 7) |
+| `report.py` | `SegmentReport`, the object `segments()` returns |
 | `render.py` | rich rendering and `to_dataframe()` |
 | `__init__.py` | `breakdown(xbrl, concept, by, period=None)`, `segments(xbrl)` |
 
@@ -109,6 +119,22 @@ presentation trees. Every stage after hierarchy runs once per period.
 
 1. **Resolve axes.** Alias or QName to a `dim_` column. Unknown names raise `ValidationError`
    with close matches. An axis with no facts for the concept raises `SegmentDataNotFoundError`.
+   **Classification** (geography and product only). These axes often carry several
+   classifications at once: MSFT tags product versus service on its income statement and ten
+   product lines in a disclosure, each adding up to revenue; BA tags non-U.S. revenue and the
+   regions inside it. Each presentation role that shows the axis and the concept is one
+   classification, made of the members that role presents (ISO `country:` and `stpr:` codes
+   count as members). Every period is run once per role; the first role whose members reconcile
+   in the latest period is used, preferring the most rows, and is named in
+   `Breakdown.classification`; other roles that reconcile are named in a warning. Member labels
+   come from that role's preferred labels: a member's fact label is the last one assigned
+   anywhere (JNJ's `country:US` reads "U.S. Plans", from its pension note). When no role
+   reconciles, every member tagged is used, as for the segment axis. On the 69 10-Ks of
+   section 7, run over every member, product reconciled for 24 of the 44 filings that tag
+   revenue by product, and geography's subtotal test alone gave 35 of 43; with one role per
+   classification, product reconciles for 34 and geography for 38. The segment axis is
+   unchanged: revenue, assets, operating income and net income break down identically on all
+   69.
 2. **Discover** (only for `segments()`). Candidate roles are presentation roles containing the
    segment axis; a title containing "segment" (case-insensitive) ranks first. The metric is the
    first concept, in a fixed family order, that has segment facts and a consolidated fact:
@@ -116,9 +142,17 @@ presentation trees. Every stage after hierarchy runs once per period.
    `RevenuesNetOfInterestExpense`, `RegulatedAndUnregulatedOperatingRevenue`, `PremiumsEarnedNet`,
    `OperatingLeaseLeaseIncome`, `PremiumsWrittenNet`; then any revenue-like monetary concept.
    Percent, ratio, per-share and count concepts are excluded.
-   For drill-down, the statement line's concept is mapped to its standard concept
-   (`get_standard_concept`), and the family (`members_of`) supplies alternates; the result says
-   when it used a related concept rather than the line's own tag.
+   For drill-down (`StatementLineItem.breakdown()`, in `line.py`), only the line's own concept
+   is broken down, for the statement's own columns, so the result reconciles to the number on
+   the statement. A related concept from the line's standard family (`members_of`) is never
+   substituted: on the 69 10-Ks scored in section 7, 71 lines had only a related concept tagged by
+   segment, and for 69 of them that concept was a different amount (AIG, CB, PGR and TRV
+   "Total revenues" against earned premiums; GOOGL `Revenues` 402,836M against
+   `RevenueFromContractWithCustomerExcludingAssessedTax` 401,426M). The error names such
+   concepts with their amounts, so the caller can break one down knowingly. Of the 550 lines
+   whose own concept is tagged by segment, 366 reconcile (revenue 56 of 72, goodwill 41 of 46,
+   total assets 27 of 35); expense lines mostly show an unexplained gap. A 10-Q line covers
+   its quarters and year to date together; columns that share an end date are named by key.
 3. **Value each member** by fact signature, meaning the set of other axes and members on a fact.
    - Qualifier axes take a single member across all segment facts and are ignored
      (PGR: every segment fact carries ProductOrService=UnderwritingOperations).
@@ -151,7 +185,8 @@ These come from the prototype's failures; each one has a test.
 2. **One basis per period.** CAT's plain PowerEnergy value is external revenue ($27.143B) while
    the other segments carry only the including-intersegment basis; mixing them breaks the total.
 3. **Never sum an axis that is not a split.** MSFT's ProductOrServiceAxis holds two overlapping
-   classifications that each total $331.839B.
+   classifications that each total $331.839B. Product and geography rows are the members of one
+   presentation role (section 4, step 1), never a subset chosen by value.
 4. **Never invent nesting.** A tree is built only from the presentation tree or from facts that
    carry both axes. An empty intersection (MSFT tags no product × segment facts) raises with
    that explanation.
@@ -176,11 +211,64 @@ These come from the prototype's failures; each one has a test.
 ## 7. Profit measures
 
 The segment profit measure is chosen by each filer (ASU 2023-07), and nothing in XBRL marks it.
-Candidates are profit-like concepts reported on the revenue basis in the segment role:
-`OperatingIncomeLoss`, the pre-tax income family, `NetIncomeLoss`, `UnderwritingIncomeLoss`,
-`GrossProfit`, and filer concepts whose names contain Income, Profit or EBITDA. `profit` is the
-first one in presentation order; `profit_measures` lists all of them. Every display names the
-concept. When none is found, `profit` raises `SegmentDataNotFoundError` with the reason.
+Implemented in `profit.py` (`profit_measures`, `choose_primary`, `is_component`).
+
+**Candidates.** Monetary concepts with numeric facts on the segment axis for the latest period
+end, presented by a role that presents the axis and has "segment" in its title (every role
+presenting the axis only when none does), whose local name reads as profit: operating, net,
+pre-tax and continuing-operations income, `ProfitLoss`, `GrossProfit`, underwriting income,
+EBIT and EBITDA, NOI, margin, segment and adjusted income or profit, and not revenue, expense, a
+balance, a ratio, a share count or a per-share amount. Expense words after "Before" or
+"Excluding" do not disqualify a name, because they say what the measure leaves out (the standard
+EBIT concept is `…BeforeInterestExpenseInterestIncomeIncomeTaxes…`). Income tax, discontinued
+operations, comprehensive income, retained earnings and nonoperating income are never the measure. The latest-period and segment-titled-role limits keep out one-off
+items tagged by segment elsewhere (PEP's FY2024 product recall charge in its FY2025 10-K, MET's
+market risk benefit roll-forward, whose "RiskMargin" reads as profit). `profit_measures` lists
+them in presentation order.
+
+**Pick.** The lowest family, then presentation order:
+
+| Rank | Family |
+|---|---|
+| 0 | company-specific (any concept outside the standard taxonomies) or `UnderwritingIncomeLoss` |
+| 1 | `OperatingIncomeLoss` |
+| 2 | `NetIncomeLoss` |
+| 3 | `ProfitLoss`, `IncomeLossFromContinuingOperations`, `…Including…NoncontrollingInterest` |
+| 4 | pre-tax `…BeforeIncomeTax…`, and any other profit-like standard concept |
+| 5 | `GrossProfit` |
+| 6 | components and partial subtotals |
+
+A component is a listed standard concept (`IncomeLossFromEquityMethodInvestments`, the
+noncontrolling-interest net income concepts, preferred dividends) or a filer's own concept whose
+name or label marks a slice or a pre-deduction subtotal: other segment items, attributable to
+noncontrolling or minority interests, NCI, the equity-method share, and income before the
+provision for credit losses (not before the provision for income taxes, which is pre-tax income
+and the measure itself). Standard concepts
+are never matched by words, because JNJ's measure itself names a noncontrolling interest. This
+skips Cigna's `ci:OtherSegmentItemsIncomeLossAttributableToNoncontrollingInterestsBeforeTax` and
+U.S. Bancorp's `usb:IncomeBeforeProvisionAndIncomeTaxes`.
+
+The pick is never presented as certain. `SegmentReport.profit_choice` holds the rule, every
+candidate and the alternatives (candidates of another family, or another company-specific
+concept; components excluded), and the
+profit `Breakdown`'s first warning repeats them. When no candidate exists, `profit` raises
+`SegmentDataNotFoundError` with the reason. The CODM prose text block is not parsed.
+
+Reconciliation uses the revenue engine unchanged. A concept with no consolidated fact is
+`not_checkable`, and its display labels the last row "Sum of rows (no consolidated fact)".
+
+**Measured** (scripts outside the repo; truth adjudicated from each filing's CODM text):
+
+| Sample | Picks matching truth | Text-evidenced truth only |
+|---|---|---|
+| 39 10-Ks the family order was fitted on | 37 of 37 (BAC undetermined, O has no candidate) | 27 of 27 |
+| 30 held-out 10-Ks | 26 of 27 (3 have no segment facts) | 22 of 22 |
+
+The one miss is GS, whose truth (pre-tax earnings) is inferred, not stated; the rule picks net
+earnings. Reconciliation of the pick, latest period: in-sample 9 tie, 16 tie with reconciling
+rows, 8 unexplained, 5 not checkable; held-out 8, 10, 5 and 4. Unexplained profit is common
+because filers reconcile segment profit with items not on the consolidation axis (ABT, JNJ,
+CAT, PFE, ORCL); the engine does not loosen tolerances or add rows to close those gaps.
 
 ## 8. Periods
 
@@ -234,6 +322,9 @@ covers an invariant and asserts values checked by hand against the filing:
 | PGR | 0000080661-26-000086 | qualifier axis | segments = $81,661M premiums earned |
 | WFC | 0000072971-26-000133 | false-tie guard | 4 segments incl. Corporate & Investment Banking |
 | SO | 0000092122-26-000006 | alias dedupe | ties after dropping ElectricUtilities alias |
+| CI | 0001739940-26-000006 | profit: NCI component skipped | adjusted pre-tax income $9,870M, Evernorth $7,221M |
+| USB | 0000036104-26-000011 | profit: pre-provision subtotal skipped | pre-tax FTE income $9,633M, Payment Services $1,711M |
+| PNC | 0000713676-26-000020 | profit: no consolidated fact | NetIncomeLoss `not_checkable`, Retail Banking $5,045M |
 
 Silence checks: a pre-XBRL or untagged filing raises `SegmentDataNotFoundError`; an unknown alias
 raises `ValidationError`; MSFT product × segment raises with the "not tagged" reason.
@@ -246,9 +337,19 @@ any `unexplained` into a tie by using a non-standard row, fails review.
 
 1. Engine plus `fin.breakdown(concept, by="segment")`: values, basis, hierarchy, reconciliation,
    `to_dataframe()`, rich display. Revenue only.
-2. `fin.segments()`: discovery, `profit`, `profit_measures`, `assets`, `views`.
-3. `StatementLineItem.breakdown()` with concept-family matching.
-4. `geography`, `product` and `customer` aliases, and two-axis cross-cuts.
+2. `fin.segments()`: discovery, `profit`, `profit_measures`, `assets`, `views`. Done: returns
+   `SegmentReport`, which adds `profit_choice` (the rule, candidates and alternatives) and
+   `breakdown(concept)` for any other measure. `assets` raises `SegmentDataNotFoundError` when
+   `us-gaap:Assets` is not tagged by segment; `segments()` raises when neither a revenue concept
+   nor a profit measure is on the segment axis. Picks scored in section 7.
+3. `StatementLineItem.breakdown()`. Done: the line's own concept only, for the statement's
+   columns; a related family concept is named in the error, never substituted (section 4,
+   step 2). `period=` also takes a list of periods.
+4. `geography` and `product`. Done: one classification per presentation role (section 4,
+   step 1), `Breakdown.classification`, labels from the role, and `by=` on
+   `StatementLineItem.breakdown()`. `customer` raises with the reason (section 2).
+5. Two-axis cross-cuts (`by=["segment", "geography"]`), and customer concentration as a
+   percentage view.
 
 Each step updates the skill YAML so agents can find the feature, and adds a documented example
 that runs as a test.
@@ -263,6 +364,12 @@ that runs as a test.
   first, and always listing the rows used, keeps that visible rather than hidden.
 - Members with negative revenue (DIS eliminations on the segment axis) could be classed as
   reconciling by sign. Not yet tested.
+- A memo member inside a classification's role (BSX's Emerging Markets, which overlaps its
+  regions) is summed with the others, so the breakdown shows an unexplained gap of minus that
+  member. Dropping it would mean choosing members by value, so the gap stays visible.
+- The finest classification that reconciles wins; when a disclosure table overlaps internally
+  (COST's item categories sum to about twice revenue), the income statement's two lines
+  (net sales 297,247M, membership fees 5,907M) are used instead.
 
 ## Open decisions
 
